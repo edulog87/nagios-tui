@@ -1,0 +1,798 @@
+"""Main application for Nagios TUI."""
+import re
+import datetime
+from typing import Any, Dict, List, Optional
+
+from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.widgets import Header, Footer, DataTable, Static, Input, Label, Tree
+from textual.containers import Container, Vertical, Horizontal, ScrollableContainer
+from textual import work, on
+
+from nagios_tui.config import Config
+from nagios_tui.client import NagiosClient, NagiosAPIError
+from nagios_tui.models import Host, Service, Comment, Downtime, Stats, HostState, ServiceState
+from nagios_tui.theme import APP_CSS
+from nagios_tui.screens.help import HelpScreen
+from nagios_tui.screens.detail import DetailScreen
+from nagios_tui.widgets.stats import create_status_text
+
+
+class ViewType:
+    """View type constants."""
+    SERVICES = "services"
+    HOSTS = "hosts"
+    COMMENTS = "comments"
+    DOWNTIMES = "downtimes"
+    HOST_SERVICES = "host_services"  # Services for a selected host
+
+
+class NagiosTUI(App):
+    """Main Nagios TUI Application."""
+
+    TITLE = "Nagios TUI"
+    CSS = APP_CSS
+
+    BINDINGS = [
+        Binding("q", "quit", "Quit"),
+        Binding("question_mark", "show_help", "Help"),
+        Binding("r", "refresh", "Refresh"),
+        Binding("p", "toggle_auto_refresh", "Pause"),
+        Binding("slash", "show_search", "Search"),
+        Binding("escape", "clear_search", "Clear", show=False),
+        # View switching
+        Binding("tab", "next_view", "Next View"),
+        Binding("1", "switch_view('services')", "[1] Services", key_display="1"),
+        Binding("2", "switch_view('hosts')", "[2] Hosts", key_display="2"),
+        Binding("3", "switch_view('comments')", "[3] Comments", key_display="3"),
+        Binding("4", "switch_view('downtimes')", "[4] Downtimes", key_display="4"),
+        # Filtering
+        Binding("f1", "filter_status(2)", "OK/UP", show=False),
+        Binding("f2", "filter_status(4)", "WARN", show=False),
+        Binding("f3", "filter_status(16)", "CRIT/DOWN", show=False),
+        Binding("f4", "filter_status(8)", "UNKN/UNREACH", show=False),
+        Binding("f5", "clear_filters", "Clear Filters", show=False),
+        # Sorting
+        Binding("s", "sort_by('status')", "Sort Status", show=False),
+        Binding("n", "sort_by('name')", "Sort Name", show=False),
+        Binding("t", "sort_by('time')", "Sort Time", show=False),
+        Binding("S", "reverse_sort", "Reverse Sort", show=False),
+        # Refresh interval
+        Binding("plus", "adjust_refresh(5)", "+Interval", show=False),
+        Binding("minus", "adjust_refresh(-5)", "-Interval", show=False),
+        # Actions
+        Binding("enter", "show_detail", "Details", show=False),
+        Binding("backspace", "go_back", "Back", show=False),
+    ]
+
+    def __init__(self, config: Optional[Config] = None):
+        """Initialize the application."""
+        super().__init__()
+        self.config = config or Config.from_env()
+        self.nagios = NagiosClient(self.config)
+        
+        # View state
+        self.current_view = ViewType.SERVICES
+        self.view_order = [
+            ViewType.SERVICES,
+            ViewType.HOSTS,
+            ViewType.HOSTGROUPS,
+            ViewType.SERVICEGROUPS,
+        ]
+        
+        # Data storage
+        self.hosts: List[Host] = []
+        self.services: List[Service] = []
+        self.hostgroups: List[HostGroup] = []
+        self.servicegroups: List[ServiceGroup] = []
+        self.stats = Stats()
+        
+        # Display state
+        self.all_rows: List[List[Any]] = []
+        self.search_filter = ""
+        self.status_filter: Optional[int] = None
+        self.sort_mode = "status"
+        self.sort_reverse = False
+        
+        # Refresh state
+        self.do_auto_refresh = self.config.auto_refresh
+        self.refresh_interval = self.config.refresh_interval
+        self.last_refresh: float = 0
+        
+        # Selected group (for group views)
+        self.selected_group: Optional[str] = None
+
+    def compose(self) -> ComposeResult:
+        """Compose the application layout."""
+        yield Header()
+        
+        # Stats panel
+        with Container(id="info-panel"):
+            yield Static(id="stat-hosts", classes="stat-box")
+            yield Static(id="stat-services", classes="stat-box")
+        
+        # View tabs indicator
+        yield Static(id="view-tabs")
+        
+        # Search container
+        with Container(id="search-container"):
+            yield Input(placeholder="Search (regex supported)...", id="search-input")
+        
+        # Main content - table for list views, tree for group views
+        yield DataTable(id="main-table")
+        
+        # Status bar
+        yield Static(id="status-bar")
+        
+        yield Footer()
+
+    async def on_mount(self) -> None:
+        """Handle application mount."""
+        # Setup table
+        table = self.query_one("#main-table", DataTable)
+        table.cursor_type = "row"
+        table.zebra_stripes = True
+        
+        # Update view tabs
+        self._update_view_tabs()
+        
+        # Initial data load
+        self.refresh_data()
+        
+        # Setup auto-refresh timer
+        self.set_interval(1.0, self._check_auto_refresh)
+
+    def _check_auto_refresh(self) -> None:
+        """Check if auto-refresh should trigger."""
+        if self.do_auto_refresh:
+            now = datetime.datetime.now().timestamp()
+            if now - self.last_refresh >= self.refresh_interval:
+                self.refresh_data()
+
+    def _update_view_tabs(self) -> None:
+        """Update the view tabs display."""
+        tabs = []
+        for view in self.view_order:
+            name = view.capitalize()
+            if view == self.current_view:
+                tabs.append(f"[bold #7aa2f7][{name}][/bold #7aa2f7]")
+            else:
+                tabs.append(f"[dim]{name}[/dim]")
+        
+        tab_line = "  ".join(tabs)
+        self.query_one("#view-tabs", Static).update(f"  {tab_line}")
+
+    def _update_stats_display(self) -> None:
+        """Update the statistics display boxes."""
+        host_stats = self.query_one("#stat-hosts", Static)
+        svc_stats = self.query_one("#stat-services", Static)
+        
+        host_content = (
+            f"[bold]HOSTS[/bold]\n"
+            f"[green]UP: {self.stats.hosts_up}[/green] | "
+            f"[red]DOWN: {self.stats.hosts_down}[/red] | "
+            f"[#ff9e64]UNREACH: {self.stats.hosts_unreachable}[/#ff9e64]"
+        )
+        
+        svc_content = (
+            f"[bold]SERVICES[/bold]\n"
+            f"[green]OK: {self.stats.services_ok}[/green] | "
+            f"[yellow]WARN: {self.stats.services_warning}[/yellow] | "
+            f"[red]CRIT: {self.stats.services_critical}[/red] | "
+            f"[#bb9af7]UNKN: {self.stats.services_unknown}[/#bb9af7]"
+        )
+        
+        host_stats.update(host_content)
+        svc_stats.update(svc_content)
+
+    def _format_relative_time(self, timestamp: Any) -> str:
+        """Format a timestamp as relative time."""
+        try:
+            if not timestamp:
+                return "Never"
+            ts = int(timestamp)
+            if ts == 0:
+                return "Never"
+            if ts > 2000000000:
+                ts = ts / 1000
+            dt = datetime.datetime.fromtimestamp(ts)
+            now = datetime.datetime.now()
+            diff = now - dt
+            seconds = diff.total_seconds()
+            if seconds < 0:
+                return "Future"
+            if seconds < 60:
+                return f"{int(seconds)}s ago"
+            if seconds < 3600:
+                return f"{int(seconds // 60)}m ago"
+            if seconds < 86400:
+                return f"{int(seconds // 3600)}h ago"
+            return f"{int(seconds // 86400)}d ago"
+        except (ValueError, TypeError, OSError):
+            return "N/A"
+
+    # === View Switching ===
+    
+    def action_next_view(self) -> None:
+        """Switch to the next view."""
+        current_idx = self.view_order.index(self.current_view)
+        next_idx = (current_idx + 1) % len(self.view_order)
+        self._switch_to_view(self.view_order[next_idx])
+
+    def action_switch_view(self, view: str) -> None:
+        """Switch to a specific view."""
+        if view in self.view_order:
+            self._switch_to_view(view)
+
+    def _switch_to_view(self, view: str) -> None:
+        """Internal method to switch views."""
+        self.current_view = view
+        self.search_filter = ""
+        self.status_filter = None
+        self.selected_group = None
+        
+        # Clear search input
+        search_input = self.query_one("#search-input", Input)
+        search_input.value = ""
+        
+        # Hide search if visible
+        search_container = self.query_one("#search-container")
+        search_container.remove_class("-visible")
+        
+        self._update_view_tabs()
+        self._update_table()
+        self.notify(f"Switched to {view.capitalize()} view", timeout=1)
+
+    # === Search ===
+    
+    def action_show_search(self) -> None:
+        """Show the search input."""
+        search_container = self.query_one("#search-container")
+        search_container.add_class("-visible")
+        self.query_one("#search-input", Input).focus()
+
+    def action_clear_search(self) -> None:
+        """Clear search and filters."""
+        search_container = self.query_one("#search-container")
+        if search_container.has_class("-visible"):
+            search_container.remove_class("-visible")
+            self.query_one("#search-input", Input).value = ""
+        self.search_filter = ""
+        self.status_filter = None
+        self._update_table()
+
+    @on(Input.Changed, "#search-input")
+    def on_search_changed(self, event: Input.Changed) -> None:
+        """Handle search input changes."""
+        self.search_filter = event.value
+        self._update_table()
+
+    # === Filtering ===
+    
+    def action_filter_status(self, status: int) -> None:
+        """Filter by status code."""
+        if self.status_filter == status:
+            self.status_filter = None
+            self.notify("Filter cleared", timeout=1)
+        else:
+            self.status_filter = status
+            # Dynamic names based on current view
+            if self.current_view in [ViewType.SERVICES, ViewType.SERVICEGROUPS]:
+                names = {2: "OK", 4: "WARNING", 16: "CRITICAL", 8: "UNKNOWN"}
+            else:
+                names = {2: "UP", 4: "DOWN", 8: "UNREACHABLE"}
+            
+            self.notify(f"Filter: {names.get(status, 'Status ' + str(status))}", timeout=1)
+        self._update_table()
+
+    def action_clear_filters(self) -> None:
+        """Clear all filters."""
+        self.search_filter = ""
+        self.status_filter = None
+        self.query_one("#search-input", Input).value = ""
+        self.query_one("#search-container").remove_class("-visible")
+        self._update_table()
+        self.notify("Filters cleared", timeout=1)
+
+    # === Sorting ===
+    
+    def action_sort_by(self, mode: str) -> None:
+        """Sort by the specified mode."""
+        if self.sort_mode == mode:
+            self.sort_reverse = not self.sort_reverse
+        else:
+            self.sort_mode = mode
+            self.sort_reverse = False
+        self._update_table()
+        direction = "desc" if self.sort_reverse else "asc"
+        self.notify(f"Sorted by {mode} ({direction})", timeout=1)
+
+    def action_reverse_sort(self) -> None:
+        """Reverse the current sort order."""
+        self.sort_reverse = not self.sort_reverse
+        self._update_table()
+
+    # === Refresh ===
+    
+    def action_refresh(self) -> None:
+        """Manually refresh data."""
+        self.refresh_data()
+
+    def action_toggle_auto_refresh(self) -> None:
+        """Toggle auto-refresh."""
+        self.do_auto_refresh = not self.do_auto_refresh
+        status = "enabled" if self.do_auto_refresh else "paused"
+        self.notify(f"Auto-refresh {status}", timeout=2)
+
+    def action_adjust_refresh(self, delta: int) -> None:
+        """Adjust the refresh interval."""
+        self.refresh_interval = max(5, min(300, self.refresh_interval + delta))
+        self.notify(f"Refresh interval: {self.refresh_interval}s", timeout=1)
+
+    # === Help ===
+    
+    def action_show_help(self) -> None:
+        """Show the help screen."""
+        self.push_screen(HelpScreen())
+
+    # === Row Selection ===
+    
+    @on(DataTable.RowSelected)
+    def on_row_selected(self, event: DataTable.RowSelected) -> None:
+        """Handle row selection in the table."""
+        row_data = event.data_table.get_row(event.row_key)
+        
+        if self.current_view == ViewType.SERVICES:
+            self._show_service_detail(row_data)
+        elif self.current_view == ViewType.HOSTS:
+            self._show_host_detail(row_data)
+        elif self.current_view == ViewType.HOSTGROUPS:
+            self._handle_hostgroup_selection(row_data)
+        elif self.current_view == ViewType.SERVICEGROUPS:
+            self._handle_servicegroup_selection(row_data)
+
+    def _show_service_detail(self, row_data: List[Any]) -> None:
+        """Show service detail screen."""
+        host_name = str(row_data[0])
+        service_name = str(row_data[1])
+        
+        # Find the service
+        for service in self.services:
+            if service.host_name == host_name and service.name == service_name:
+                self.push_screen(DetailScreen(service, self.nagios, is_service=True))
+                return
+
+    def _show_host_detail(self, row_data: List[Any]) -> None:
+        """Show host detail screen."""
+        host_name = str(row_data[0])
+        
+        # Find the host
+        for host in self.hosts:
+            if host.name == host_name:
+                self.push_screen(DetailScreen(host, self.nagios, is_service=False))
+                return
+
+    def _handle_hostgroup_selection(self, row_data: List[Any]) -> None:
+        """Handle hostgroup row selection."""
+        if self.selected_group:
+            # We're viewing group members, show host detail
+            host_name = str(row_data[0])
+            for host in self.hosts:
+                if host.name == host_name:
+                    self.push_screen(DetailScreen(host, self.nagios, is_service=False))
+                    return
+        else:
+            # Select the group and show its members
+            group_name = str(row_data[0])
+            self.selected_group = group_name
+            self._update_table()
+
+    def _handle_servicegroup_selection(self, row_data: List[Any]) -> None:
+        """Handle servicegroup row selection."""
+        if self.selected_group:
+            # We're viewing group members, show service detail
+            host_name = str(row_data[0])
+            service_name = str(row_data[1])
+            for service in self.services:
+                if service.host_name == host_name and service.name == service_name:
+                    self.push_screen(DetailScreen(service, self.nagios, is_service=True))
+                    return
+        else:
+            # Select the group and show its members
+            group_name = str(row_data[0])
+            self.selected_group = group_name
+            self._update_table()
+
+    # === Data Refresh ===
+    
+    @work
+    async def refresh_data(self) -> None:
+        """Refresh all data from Nagios."""
+        self.last_refresh = datetime.datetime.now().timestamp()
+        status_bar = self.query_one("#status-bar", Static)
+        status_bar.update("Fetching data...")
+        
+        try:
+            # Fetch all data
+            self.hosts, self.services, self.stats = await self.nagios.get_all_data()
+            
+            # Fetch groups
+            try:
+                self.hostgroups = await self.nagios.get_hostgroups()
+            except NagiosAPIError:
+                self.hostgroups = []
+            
+            try:
+                self.servicegroups = await self.nagios.get_servicegroups()
+            except NagiosAPIError:
+                self.servicegroups = []
+            
+            self._update_stats_display()
+            self._update_table()
+            
+        except NagiosAPIError as e:
+            status_bar.update(f"Error: {e}")
+            self.notify(str(e), severity="error", timeout=5)
+        except Exception as e:
+            status_bar.update(f"Error: {e}")
+            self.notify(f"Unexpected error: {e}", severity="error", timeout=5)
+
+    def _update_table(self) -> None:
+        """Update the main data table based on current view and filters."""
+        table = self.query_one("#main-table", DataTable)
+        table.clear(columns=True)
+        
+        if self.current_view == ViewType.SERVICES:
+            self._populate_services_table(table)
+        elif self.current_view == ViewType.HOSTS:
+            self._populate_hosts_table(table)
+        elif self.current_view == ViewType.HOSTGROUPS:
+            self._populate_hostgroups_table(table)
+        elif self.current_view == ViewType.SERVICEGROUPS:
+            self._populate_servicegroups_table(table)
+        
+        self._update_status_bar()
+
+    def _populate_services_table(self, table: DataTable) -> None:
+        """Populate the table with services."""
+        table.add_columns("HOST", "SERVICE", "STATUS", "LAST CHECK", "OUTPUT")
+        
+        rows = []
+        for svc in self.services:
+            # Apply filters
+            if self.status_filter is not None and svc.state.value != self.status_filter:
+                continue
+            
+            if self.search_filter:
+                try:
+                    pattern = re.compile(self.search_filter, re.IGNORECASE)
+                    if not (pattern.search(svc.host_name) or pattern.search(svc.name)):
+                        continue
+                except re.error:
+                    if self.search_filter.lower() not in svc.host_name.lower() and \
+                       self.search_filter.lower() not in svc.name.lower():
+                        continue
+            
+            status_text = create_status_text(svc.state.display_name, svc.badges)
+            rows.append([
+                svc.host_name,
+                svc.name,
+                status_text,
+                self._format_relative_time(svc.last_check),
+                Text(svc.plugin_output, no_wrap=True),
+                svc.state.value,  # For sorting
+            ])
+        
+        # Sort
+        rows = self._sort_rows(rows, status_col=5)
+        
+        # Add to table (without sort column)
+        for row in rows:
+            table.add_row(*row[:-1])
+
+    def _populate_hosts_table(self, table: DataTable) -> None:
+        """Populate the table with hosts."""
+        table.add_columns("HOST", "STATUS", "LAST CHECK", "OUTPUT")
+        
+        rows = []
+        for host in self.hosts:
+            # Apply filters
+            if self.status_filter is not None and host.state.value != self.status_filter:
+                continue
+            
+            if self.search_filter:
+                try:
+                    pattern = re.compile(self.search_filter, re.IGNORECASE)
+                    if not pattern.search(host.name):
+                        continue
+                except re.error:
+                    if self.search_filter.lower() not in host.name.lower():
+                        continue
+            
+            status_text = create_status_text(host.state.display_name, host.badges)
+            rows.append([
+                host.name,
+                status_text,
+                self._format_relative_time(host.last_check),
+                Text(host.plugin_output, no_wrap=True),
+                host.state.value,  # For sorting
+            ])
+        
+        # Sort
+        rows = self._sort_rows(rows, status_col=4)
+        
+        # Add to table (without sort column)
+        for row in rows:
+            table.add_row(*row[:-1])
+
+    def _populate_hostgroups_table(self, table: DataTable) -> None:
+        """Populate the table with hostgroups or group members."""
+        if self.selected_group:
+            # Show hosts in the selected group
+            table.add_columns("HOST", "STATUS", "LAST CHECK", "OUTPUT")
+            
+            # Find the group
+            group = None
+            for hg in self.hostgroups:
+                if hg.name == self.selected_group:
+                    group = hg
+                    break
+            
+            if group:
+                rows = []
+                for host in self.hosts:
+                    if host.name in group.members:
+                        # Apply status filter
+                        if self.status_filter is not None and host.state.value != self.status_filter:
+                            continue
+                            
+                        status_text = create_status_text(host.state.display_name, host.badges)
+                        rows.append([
+                            host.name,
+                            status_text,
+                            self._format_relative_time(host.last_check),
+                            Text(host.plugin_output, no_wrap=True),
+                            host.state.value,
+                        ])
+                
+                rows = self._sort_rows(rows, status_col=4)
+                for row in rows:
+                    table.add_row(*row[:-1])
+        else:
+            # Show list of hostgroups
+            table.add_columns("GROUP", "ALIAS", "HOSTS", "STATUS")
+            
+            rows = []
+            for hg in self.hostgroups:
+                if self.search_filter:
+                    try:
+                        pattern = re.compile(self.search_filter, re.IGNORECASE)
+                        if not (pattern.search(hg.name) or pattern.search(hg.alias)):
+                            continue
+                    except re.error:
+                        if self.search_filter.lower() not in hg.name.lower():
+                            continue
+                
+                # Calculate group status
+                up = down = unreach = 0
+                for host in self.hosts:
+                    if host.name in hg.members:
+                        if host.state == HostState.UP:
+                            up += 1
+                        elif host.state == HostState.DOWN:
+                            down += 1
+                        else:
+                            unreach += 1
+                
+                # Determine overall status
+                if down > 0:
+                    status = create_status_text("DOWN", f" ({down})")
+                    sort_val = 2
+                elif unreach > 0:
+                    status = create_status_text("UNREACH", f" ({unreach})")
+                    sort_val = 1
+                else:
+                    status = create_status_text("UP", f" ({up})")
+                    sort_val = 0
+                
+                rows.append([
+                    hg.name,
+                    hg.alias,
+                    str(len(hg.members)),
+                    status,
+                    sort_val,
+                ])
+            
+            # Sort by status (problems first) then name
+            rows = sorted(rows, key=lambda x: (-x[4], x[0]))
+            if self.sort_reverse:
+                rows = list(reversed(rows))
+            
+            for row in rows:
+                table.add_row(*row[:-1])
+
+    def _populate_servicegroups_table(self, table: DataTable) -> None:
+        """Populate the table with servicegroups or group members."""
+        if self.selected_group:
+            # Show services in the selected group
+            table.add_columns("HOST", "SERVICE", "STATUS", "LAST CHECK", "OUTPUT")
+            
+            # Find the group
+            group = None
+            for sg in self.servicegroups:
+                if sg.name == self.selected_group:
+                    group = sg
+                    break
+            
+            if group:
+                rows = []
+                # members is a list of dicts with host_name and service_description
+                member_keys = set()
+                for member in group.members:
+                    if isinstance(member, dict):
+                        key = f"{member.get('host_name', '')}::{member.get('service_description', '')}"
+                        member_keys.add(key)
+                
+                for svc in self.services:
+                    if svc.key in member_keys:
+                        # Apply status filter
+                        if self.status_filter is not None and svc.state.value != self.status_filter:
+                            continue
+                            
+                        status_text = create_status_text(svc.state.display_name, svc.badges)
+                        rows.append([
+                            svc.host_name,
+                            svc.name,
+                            status_text,
+                            self._format_relative_time(svc.last_check),
+                            Text(svc.plugin_output, no_wrap=True),
+                            svc.state.value,
+                        ])
+                
+                rows = self._sort_rows(rows, status_col=5)
+                for row in rows:
+                    table.add_row(*row[:-1])
+        else:
+            # Show list of servicegroups
+            table.add_columns("GROUP", "ALIAS", "SERVICES", "STATUS")
+            
+            rows = []
+            for sg in self.servicegroups:
+                if self.search_filter:
+                    try:
+                        pattern = re.compile(self.search_filter, re.IGNORECASE)
+                        if not (pattern.search(sg.name) or pattern.search(sg.alias)):
+                            continue
+                    except re.error:
+                        if self.search_filter.lower() not in sg.name.lower():
+                            continue
+                
+                # Calculate group status
+                ok = warn = crit = unkn = 0
+                member_keys = set()
+                for member in sg.members:
+                    if isinstance(member, dict):
+                        key = f"{member.get('host_name', '')}::{member.get('service_description', '')}"
+                        member_keys.add(key)
+                
+                for svc in self.services:
+                    if svc.key in member_keys:
+                        if svc.state == ServiceState.OK:
+                            ok += 1
+                        elif svc.state == ServiceState.WARNING:
+                            warn += 1
+                        elif svc.state == ServiceState.CRITICAL:
+                            crit += 1
+                        else:
+                            unkn += 1
+                
+                # Determine overall status
+                if crit > 0:
+                    status = create_status_text("CRIT", f" ({crit})")
+                    sort_val = 3
+                elif unkn > 0:
+                    status = create_status_text("UNKN", f" ({unkn})")
+                    sort_val = 2
+                elif warn > 0:
+                    status = create_status_text("WARN", f" ({warn})")
+                    sort_val = 1
+                else:
+                    status = create_status_text("OK", f" ({ok})")
+                    sort_val = 0
+                
+                rows.append([
+                    sg.name,
+                    sg.alias,
+                    str(len(sg.members)),
+                    status,
+                    sort_val,
+                ])
+            
+            # Sort by status (problems first) then name
+            rows = sorted(rows, key=lambda x: (-x[4], x[0]))
+            if self.sort_reverse:
+                rows = list(reversed(rows))
+            
+            for row in rows:
+                table.add_row(*row[:-1])
+
+    def _sort_rows(self, rows: List[List[Any]], status_col: int) -> List[List[Any]]:
+        """Sort rows based on current sort mode."""
+        if not rows:
+            return rows
+        
+        if self.sort_mode == "status":
+            # Sort by status (problems first)
+            rows = sorted(rows, key=lambda x: (-x[status_col], str(x[0])))
+        elif self.sort_mode == "name":
+            rows = sorted(rows, key=lambda x: str(x[0]).lower())
+        elif self.sort_mode == "time":
+            # Keep original order (already sorted by API)
+            pass
+        
+        if self.sort_reverse:
+            rows = list(reversed(rows))
+        
+        return rows
+
+    def _update_status_bar(self) -> None:
+        """Update the status bar."""
+        table = self.query_one("#main-table", DataTable)
+        row_count = table.row_count
+        
+        # Build status parts
+        parts = []
+        
+        # Auto-refresh indicator
+        if self.do_auto_refresh:
+            parts.append(f"[green]AUTO[/green] {self.refresh_interval}s")
+        else:
+            parts.append("[yellow]PAUSED[/yellow]")
+        
+        # View name
+        view_name = self.current_view.upper()
+        if self.selected_group:
+            view_name = f"{self.selected_group} (Backspace to go back)"
+        parts.append(f"VIEW: {view_name}")
+        
+        # Row count
+        total = len(self.services) if self.current_view == ViewType.SERVICES else len(self.hosts)
+        if self.current_view in [ViewType.HOSTGROUPS, ViewType.SERVICEGROUPS] and not self.selected_group:
+            total = len(self.hostgroups) if self.current_view == ViewType.HOSTGROUPS else len(self.servicegroups)
+        parts.append(f"COUNT: {row_count}/{total}")
+        
+        # Filter info
+        if self.status_filter is not None:
+            if self.current_view in [ViewType.SERVICES, ViewType.SERVICEGROUPS]:
+                names = {2: "OK", 4: "WARN", 16: "CRIT", 8: "UNKN"}
+            else:
+                names = {2: "UP", 4: "DOWN", 8: "UNREACH"}
+            parts.append(f"FILTER: {names.get(self.status_filter, '?')}")
+        
+        if self.search_filter:
+            parts.append(f"SEARCH: {self.search_filter[:15]}")
+        
+        status_text = " | ".join(parts)
+        self.query_one("#status-bar", Static).update(status_text)
+
+    def on_key(self, event) -> None:
+        """Handle key events."""
+        if event.key == "backspace" and self.selected_group:
+            self.selected_group = None
+            self._update_table()
+            event.prevent_default()
+
+    async def on_unmount(self) -> None:
+        """Clean up on unmount."""
+        await self.nagios.close()
+
+
+def main() -> None:
+    """Main entry point."""
+    app = NagiosTUI()
+    app.run()
+
+
+if __name__ == "__main__":
+    main()
