@@ -2,7 +2,8 @@
 
 A modern, powerful Terminal User Interface (TUI) for Nagios monitoring, built with Python and [Textual](https://textual.textualize.io/). It provides a fast, keyboard-centric way to monitor and manage your Nagios infrastructure directly from your terminal.
 
-![Nagios TUI](https://raw.githubusercontent.com/edulog87/nagios-tui/main/docs/screenshot.png)
+![Nagios TUI](img/nagios-tui-1.png)
+> _The image shown has been anonymized using AI to protect sensitive data._
 
 ## What is Nagios?
 
